@@ -1,0 +1,153 @@
+\input{preamble}
+
+% The preamble's \header is for homework assignments; use a project header instead.
+\renewcommand\header[3]{
+    \begin{center}
+        {\large
+        UCSD CSE 167 Final Project (#1): \\
+        \vspace{0.3cm}
+        \Large
+        #2  \\
+        \vspace{0.3cm}
+        \large
+        #3}
+    \end{center}
+}
+
+\begin{document}
+
+\header{Balboa++}{Ray-traced Cel Shading for Position-based Dynamics}{Poom Taebanpakul}
+
+
+\begin{figure}[h]
+\centering
+\begin{subfigure}[b]{0.24\linewidth}\includegraphics[width=\linewidth]{imgs/hilltop_0.png}\caption{$t = 0$\,s}\end{subfigure}
+\begin{subfigure}[b]{0.24\linewidth}\includegraphics[width=\linewidth]{imgs/hilltop_1.png}\caption{$t = 0.8$\,s}\end{subfigure}
+\begin{subfigure}[b]{0.24\linewidth}\includegraphics[width=\linewidth]{imgs/hilltop_2.png}\caption{$t = 2$\,s}\end{subfigure}
+\begin{subfigure}[b]{0.24\linewidth}\includegraphics[width=\linewidth]{imgs/hilltop_3.png}\caption{$t = 8$\,s}\end{subfigure}
+\caption{The showcase scene \lstinline{scenes/balboapp/hilltop.py} (video: \lstinline{videos/balboapp_hilltop.mp4}). A banner tied to two wooden posts falls, drapes over a low-poly rock and settles. A rope tied to a post swings down. Everything is simulated with the unchanged HW4 solver and rendered with a ray-traced toon shader.}
+\label{fig:teaser}
+\end{figure}
+
+\section{Overview}
+
+In this project, I combined HW3 ray tracing and HW4 position-based dynamics (PBD) simulator. and add cel-shading into it
+
+\paragraph{Running it}
+\begin{lstlisting}[language=bash]
+uv run python main.py pp_6 scenes/balboapp/hilltop.py           # interactive, space = start/pause
+uv run python main.py pp_6 scenes/balboapp/hilltop.py -output videos/balboapp_hilltop.mp4 -duration 8
+uv run python main.py pp_3 scenes/hw4/cloth.py                  # any HW4 scene works
+\end{lstlisting}
+
+\paragraph{Pipeline} Each frame runs these GPU passes, all in Slang:
+\begin{enumerate}
+\item \textbf{Simulate}: HW4 \lstinline{predict} $\rightarrow$ \lstinline{detect_collision} $\rightarrow$ Jacobi \lstinline{project_constraints} $\rightarrow$ \lstinline{update_velocity}, repeated for each substep.
+\item \textbf{Triangulate} the particles: cloth vertices and normals, a sphere around each particle, a tube for each rope segment (\lstinline{balboapp_geometry.slang}).
+\item \textbf{Refit} the BVH over the moving triangles from the bottom up, one dispatch per tree level.
+\item \textbf{Ray trace} with toon shading, shadow rays and mirror bounces. This pass also writes a G-buffer (\lstinline{balboapp_raytrace.slang}).
+\item \textbf{Outline}: edge detection on the G-buffer, then compositing the outlines (\lstinline{balboapp_outline.slang}).
+\end{enumerate}
+
+\section{Implementation}
+
+\subsection{Copying HW4}
+
+\lstinline{balboapp/balboapp_1.slang} to \lstinline{balboapp_6.slang} are direct copies of \lstinline{hw4/hw4_1..6.slang}. \lstinline{balboapp/balboapp.py} is \lstinline{hw4/hw4.py} with the app class, shader paths and function names renamed (plus unpacking the new \lstinline{build_bvh} return value), and \lstinline{record.py} is copied as well.
+
+\subsection{Turning everything into triangles}
+
+\paragraph{Static colliders} These are triangulated once on the CPU like HW4's \lstinline{make_collider_mesh}, but with an index buffer:
+\begin{itemize}
+\item planes become two large quads
+\item spheres become $48\times24$ UV spheres
+\item the collision mesh is used as is
+\end{itemize}
+Each triangle carries a \lstinline{uint2(material, object_id)}. The object id is used by the outline pass. A static BVH is built once.
+
+\paragraph{Moving geometry} 
+Every frame, three kernels rewrite the vertex and normal buffers:
+\begin{itemize}
+\item \lstinline{update_cloth}: copies particle positions. Normals use the same grid finite difference as \lstinline{hw4_viewer.slang}, $n = (x_{i+1,j} - x_{i-1,j}) \times (x_{i,j+1} - x_{i,j-1})$. A cloth that is not a grid falls back to an area-weighted average of the incident face normals, using a vertex$\rightarrow$triangle CSR list.
+\item \lstinline{update_spheres}: places a once-subdivided icosahedron (80 triangles) at each particle when \lstinline{show_particles} is set, and at every rope joint. The joint spheres hide the gaps between tube segments.
+\item \lstinline{update_tubes}: builds an open 6-sided tube around each rope edge in an orthonormal frame $(u, w)$ perpendicular to the segment direction.
+\end{itemize}
+
+\subsection{BVH refit on the GPU}
+
+The tree is built once on the CPU from the first frame's triangles. Each frame, only the boxes are recomputed, from the bottom up:
+\begin{lstlisting}[language=Slang]
+// one thread per node of the current level
+if (node.is_leaf) {      // box of its triangles
+    for (uint i = node.triangle_begin; i < node.triangle_end; i++) ...
+} else {                 // union of the two children
+    uint left = node_id + 1;                             // preorder
+    uint right = uint(bvh_nodes[left].next_index);       // end of the left subtree
+    bmin = min(bvh_nodes[left].bbox_min, bvh_nodes[right].bbox_min);
+    bmax = max(bvh_nodes[left].bbox_max, bvh_nodes[right].bbox_max);
+}
+\end{lstlisting}
+A parent needs both children finished so I group the node ids by depth and launch one dispatch per level by deepest first with a \lstinline{global_barier()} in between. The preorder layout gives the right child as the result. This makes refitting \(O(n)\) without sorting.
+
+\subsection{Cel-shaded ray tracing}
+
+The kernel combines the HW3 3.6 loop with two triangle soups (static + moving), each with its own BVH. The closest hit across both gives the triangle. The shading normal is interpolated from the vertex normals and flipped to face the viewer, because the cloth has no back side. Shading then works as follows.
+
+\begin{itemize}
+\item \textbf{Two-tone sun.} With $s$ the direction towards the sun:
+\[
+\text{lit} = \text{smoothstep}(\tau - \epsilon,\, \tau + \epsilon,\, n\cdot s)\cdot V,
+\qquad c = \text{lerp}(\rho \odot c_{\text{shadow}},\, \rho \odot c_{\text{sun}},\, \text{lit}),
+\]
+Here $V \in \{0, 1\}$ is the result of a shadow ray towards the sun, $\rho$ is the albedo, $\tau = 0.05$, and $\epsilon = 0.03$ gives a narrow, slightly soft edge. $c_{\text{shadow}}$ is blue (0.36, 0.42, 0.70), so shadows look cool instead of grey. Cast shadows and the light/shadow boundary fall into the \emph{same} dark tone, which is the key to the flat, painted look.
+\item \textbf{Hard specular} Phong $n \cdot h$ goes through a very narrow smoothstep at a per-material threshold (0.985 by default). This gives the solid-edged highlights typical of cel shading.
+\item \textbf{Warm rim light} $\text{rim} = \text{smoothstep}(0.62, 0.72, 1 - n\cdot v)$, multiplied by a factor so it only appears on the side facing the sun. For planes it has to be turned off per material: on a flat plane at grazing angles, $1 - n \cdot v$ also grows towards 1, so the whole distant ground would light up as a large bright ellipse (I hit this bug, see \cref{sec:debug}).
+\item \textbf{Point lights} HW3's point lights also work: $I\,(n\cdot l)/(\pi d^2)$, with a shadow ray, quantized to thirds.
+\item \textbf{Haze and sky} $c \leftarrow \text{lerp}(c, c_{\text{horizon}}, 1 - e^{-\sigma t})$. The sky is a three-stop gradient (horizon $\to$ mid $\to$ zenith) plus a sun disk.
+\item \textbf{Mirrors.} If $K_r > 0$, the HW3 loop continues for up to \lstinline{max_depth} bounces. The mirror orb in \cref{fig:teaser} reflects the toon-shaded world, outlines excluded.
+\end{itemize}
+The primary hit also writes a G-buffer: (normal, $t$) and (albedo, object id).
+
+\subsection{Screen-space outlines}
+
+\begin{figure}[t]
+\centering
+\begin{subfigure}[b]{0.32\linewidth}\includegraphics[width=\linewidth]{imgs/gbuf_normal.png}\caption{normals}\end{subfigure}
+\begin{subfigure}[b]{0.32\linewidth}\includegraphics[width=\linewidth]{imgs/gbuf_invdepth.png}\caption{inverse depth $1/t$}\end{subfigure}
+\begin{subfigure}[b]{0.32\linewidth}\includegraphics[width=\linewidth]{imgs/gbuf_id.png}\caption{object ids}\end{subfigure}
+\begin{subfigure}[b]{0.32\linewidth}\includegraphics[width=\linewidth]{imgs/edges.png}\caption{detected edges}\end{subfigure}
+\begin{subfigure}[b]{0.32\linewidth}\includegraphics[width=\linewidth]{imgs/stage_shaded.png}\caption{toon shading only}\end{subfigure}
+\begin{subfigure}[b]{0.32\linewidth}\includegraphics[width=\linewidth]{imgs/stage_final.png}\caption{with outlines}\end{subfigure}
+\caption{G-buffer and outline pass on the showcase scene. Note that the ground in (b) is a smooth ramp yet produces no edges. Its inverse depth is linear in screen space, so its Laplacian is zero.}
+\label{fig:gbuffer}
+\end{figure}
+
+The outline pass looks at the 3$\times$3 neighbourhood of every pixel (\cref{fig:gbuffer}) for three kinds of edges:
+\begin{enumerate}
+\item \textbf{Object id changes} counted only when the neighbour is \emph{farther}, so a silhouette is 1 pixel wide and drawn on the object side.
+\item \textbf{Depth creases and silhouettes} from the Laplacian of \emph{inverse} depth. A Sobel filter on depth would not work: the ground plane seen at a grazing angle has a large depth gradient everywhere. For any plane, $1/t$ (with $t$ the hit distance along a normalized ray) is an \emph{affine} function of the screen coordinates. This is the same fact that makes $1/w$ interpolate linearly in perspective-correct rasterization (HW2). The second derivative of $1/t$ is therefore exactly 0 on any plane and large at silhouettes and creases. I divide by the centre's $1/t$ to make it scale-invariant and keep only the sign where the centre is nearer.
+\item \textbf{Normal creases} from a Sobel filter on the normal buffer (cloth folds, rock facets).
+\end{enumerate}
+The outline colour is the object's own albedo $\times$ 0.25, a darker version of its colour instead of pure black, and it fades with the same haze factor.
+
+\section{Results}
+
+I am quite proud of the results. I achieved my goal to make ray-traced cel-shading shaders with physics simulation.
+
+\section{Difficulties}
+
+\begin{enumerate}
+\item\textbf{Fine tuning the parameters} I had a bit of troubles tuning the parameters so the cel-shading looks nice.
+\item\textbf{Bugs} I tried to find bugs a lot but inevitably failed. So I had to use LLM to help me find them. The bugs are sometimes wrong in the logical sense but sometimes it is also just wrong numbers
+\item\textbf{Non-Slang files} I have to admit that coding for non slang files which are given in the prior Homework is very difficult for me. I had to read a LOT of code written by someone else(The professor) which is something I have never done before. Hence it was one of the most difficult tasks of the project. I also do not know much about the python files and probably still do not know much about them
+\end{enumerate}
+
+\section{Use of AI tools}
+I know it is not ideal to use AIs or LLMs but have to admit I did use them. The AI or LLM mentioned in this document is assumed to be Claude chatbot. Here are the declarations of how I used them.
+\begin{enumerate}
+\item\textbf{Implementation and bug fixings} I gotta admit I used the LLM to help me with the logic, explaining the concepts needed to do this project. I then use the information given from the LLM to write the first version of the project. Of course, it did not work properly. In fact, it did not even run. I found it very frustrating fixing the code though I wrote them on my own, not mentioning the code I copied from prior homeworks. After implementing the first version, I input my files to the LLM and let it finds bugs or other flaws in my code. This helped me a lot in the making of this whole project.
+\item\textbf{Writeup} I wanted to write this report in \LaTeX but I am not yet an expert in the language so I asked the LLM a lot about the syntax and how to display the way I wanted. Especially, with the images.
+\item\textbf{The scene} This is on me. I did not manage my time well and I have to admit that I only fed my idea to the LLM and let it make the scene for me. This time around it is truly my bad. I only finished the project a day before the presentation day so for the scene I did not have time to do much like I thought I would. Sadly it was produced by AI
+\end{enumerate}
+
+\end{document}

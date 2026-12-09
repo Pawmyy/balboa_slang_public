@@ -3,6 +3,7 @@ import hw1
 import hw2
 import hw3
 import hw4
+import balboapp
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -128,6 +129,22 @@ if __name__ == "__main__":
         ("4_4", hw4.hw4_4),
         ("4_5", hw4.hw4_5),
         ("4_6", hw4.hw4_6)
+    ]:
+        p = subparsers.add_parser(part)
+        p.add_argument('scene')
+        p.add_argument('-output', type=str, default=argparse.SUPPRESS)
+        p.add_argument('-duration', type=float, default=6.0)
+        p.add_argument('-fps', type=int, default=30)
+        p.set_defaults(func=func)
+
+    # balboa++: HW4 physics + ray-traced cel shading
+    for part, func in [
+        ("pp_1", balboapp.pp_1),
+        ("pp_2", balboapp.pp_2),
+        ("pp_3", balboapp.pp_3),
+        ("pp_4", balboapp.pp_4),
+        ("pp_5", balboapp.pp_5),
+        ("pp_6", balboapp.pp_6)
     ]:
         p = subparsers.add_parser(part)
         p.add_argument('scene')
