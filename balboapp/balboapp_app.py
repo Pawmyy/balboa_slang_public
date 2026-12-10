@@ -8,9 +8,6 @@ from . import bvh
 width = 800
 height = 600
 
-# ---------------------------------------------------------------------------
-# Default look (BotW-inspired toon palette, linear RGB)
-# ---------------------------------------------------------------------------
 DEFAULT_SUN = {
     # Same direction as the light in hw4_viewer.slang
     "direction": (0.4, 0.8, -0.6),
@@ -324,7 +321,7 @@ class BalboaApp:
                 self.device, host_spheres, "float4"
             )
 
-        # ---------------- Shaders ----------------
+        # Shaders
         geo = "balboapp/balboapp_geometry.slang"
         self.update_cloth_shader = device.load_compute_shader(
             self.device, geo, "update_cloth"
@@ -346,7 +343,7 @@ class BalboaApp:
 
         scene_materials = scene.get("materials", {})
 
-        # ---------------- Static colliders -> triangles + BVH ----------------
+        # Static colliders -> triangles + BVH
         static, materials, next_object_id = make_static_geometry(
             host_planes,
             host_spheres,
@@ -382,7 +379,7 @@ class BalboaApp:
             self.device, module.BVHNode, s_nodes
         )
 
-        # ---------------- Dynamic geometry layout ----------------
+        # Dynamic geometry layout
         # [cloth vertices (= particles)] [sphere instances] [rope tubes]
         d_triangles, d_info = [], []
         num_dyn_vertices = 0
@@ -592,7 +589,7 @@ class BalboaApp:
             self.device, module.BVHNode, d_nodes
         )
 
-        # ---------------- Lights, sky, style ----------------
+        # Lights, sky, style
         sun = dict(DEFAULT_SUN)
         sun.update(scene.get("sun", {}))
         sky = dict(DEFAULT_SKY)
@@ -632,7 +629,7 @@ class BalboaApp:
             "num_lights": len(lights),
         }
 
-        # ---------------- Camera (HW3 model, HW4 keys) ----------------
+        # Camera (HW3 model, HW4 keys)
         cam_pos = np.array(scene.get("cam_pos", (0, 0, 0)), dtype=np.float32)
         cam_target = np.array(scene.get("cam_target", (0, 0, -1)), dtype=np.float32)
         cam_up = np.array(scene.get("cam_up", (0, 1, 0)), dtype=np.float32)
@@ -653,7 +650,7 @@ class BalboaApp:
             "fov_x": float(scene.get("fov_x", default_fov_x)),
         }
 
-        # ---------------- Images ----------------
+        # Images
         self.hdr_image = buffer.create_texture_2d(self.device, width, height)
         self.normal_depth_image = buffer.create_texture_2d(self.device, width, height)
         self.albedo_id_image = buffer.create_texture_2d(self.device, width, height)
